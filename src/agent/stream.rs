@@ -126,6 +126,7 @@ pub(super) struct StreamOutcome {
 
 pub(super) async fn collect<R>(
     mut stream: StreamingResult<R>,
+    mut history: Vec<Message>,
     title: &str,
     scroll_char_speed_limit: usize,
 ) -> Result<StreamOutcome> {
@@ -222,10 +223,13 @@ pub(super) async fn collect<R>(
     let final_response = final_response.ok_or_else(|| {
         Error::AgentResponse("Agent stream ended without a final response.".to_string())
     })?;
-    let messages = final_response.history().unwrap_or_default().to_vec();
+    // rig 的最终历史只包含本次调用新增的消息, 需要接在输入历史之后.
+    history.extend_from_slice(final_response.history().ok_or_else(|| {
+        Error::AgentResponse("Agent stream ended without conversation history.".to_string())
+    })?);
     Ok(StreamOutcome {
         final_text: final_response.response().to_string(),
-        messages,
+        messages: history,
         usage: final_response.usage(),
     })
 }

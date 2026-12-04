@@ -1,10 +1,11 @@
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use howlto::{
-    agent::answer::AnswerAgent,
+    agent::answer::{AnswerAgent, ModifyOption},
     config::{AppConfig, profile::AnswerProfile},
     shell::Shell,
 };
+use rig_core::message::Message;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -230,12 +231,72 @@ async fn explicit_history_is_sent_to_the_next_completion() {
         .unwrap();
 
     assert_eq!(second.final_text, "second answer");
+    assert!(second.messages.starts_with(&first.messages));
+    assert_eq!(second.messages.len(), first.messages.len() + 2);
     let requests = server.requests().await;
     assert_eq!(requests.len(), 2);
     let messages = requests[1]["messages"].as_array().unwrap();
     assert!(messages.iter().any(|message| {
         message["role"] == "assistant" && message.to_string().contains("first answer")
     }));
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn repeated_modify_preserves_complete_history() {
+    let server = MockServer::start(vec![
+        tool_response(
+            "submit_commands",
+            r#"{"commands":[{"command":"printf original"}]}"#,
+        ),
+        text_response("original answer"),
+        text_response("first revision"),
+        text_response("second revision"),
+        text_response("follow-up answer"),
+    ])
+    .await;
+    let agent = make_agent(&server.base_url);
+    let mut response = agent
+        .resolve()
+        .prompt("original question".to_string())
+        .attached("original attachment".to_string())
+        .call()
+        .await
+        .unwrap();
+    for (prompt, command) in [
+        ("first modification", "printf original"),
+        ("second modification", "printf revised"),
+    ] {
+        let previous = response.messages.clone();
+        response = agent
+            .resolve()
+            .prompt(prompt.to_string())
+            .modify_option(ModifyOption::new(previous.clone(), command.to_string()))
+            .call()
+            .await
+            .unwrap();
+        assert!(response.messages.starts_with(&previous));
+    }
+    agent
+        .resolve()
+        .prompt("follow-up question".to_string())
+        .history(response.messages)
+        .call()
+        .await
+        .unwrap();
+
+    let requests = server.requests().await;
+    assert_eq!(requests.len(), 5);
+    for index in 2..requests.len() {
+        let previous = requests[index - 1]["messages"].as_array().unwrap();
+        let current = requests[index]["messages"].as_array().unwrap();
+        assert!(current.starts_with(previous));
+        assert!(current.len() > previous.len());
+        assert_eq!(
+            current.iter().filter(|message| message["role"] == "tool").count(),
+            1
+        );
+    }
     server.finish().await;
 }
 
@@ -319,15 +380,29 @@ async fn unknown_tool_separator_is_repaired() {
 async fn empty_primary_response_uses_no_tool_finalizer() {
     let server = MockServer::start(vec![empty_response(), text_response("finalized")]).await;
     let agent = make_agent(&server.base_url);
+    let history = vec![
+        Message::user("earlier question"),
+        Message::assistant("earlier answer"),
+    ];
     let response = agent
         .resolve()
         .prompt("do not leave me blank".to_string())
+        .history(history.clone())
         .call()
         .await
         .unwrap();
     assert_eq!(response.final_text, "finalized");
     assert!(response.commands.is_empty());
-    assert_eq!(server.requests().await.len(), 2);
+    assert!(response.messages.starts_with(&history));
+    assert_eq!(response.messages.len(), history.len() + 3);
+    assert_eq!(
+        response.messages[history.len()],
+        Message::user("do not leave me blank")
+    );
+    let requests = server.requests().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1]["messages"].as_array().unwrap()[1..]
+        .starts_with(&requests[0]["messages"].as_array().unwrap()[1..]));
     server.finish().await;
 }
 
@@ -424,14 +499,25 @@ async fn provider_error_after_tool_call_retries_with_structured_history() {
     ])
     .await;
     let agent = make_agent(&server.base_url);
+    let history = vec![
+        Message::user("earlier question"),
+        Message::assistant("earlier answer"),
+    ];
     let response = agent
         .resolve()
         .prompt("continue after a command".to_string())
+        .history(history.clone())
         .call()
         .await
         .unwrap();
     assert_eq!(response.final_text, "continued after retry");
     assert_eq!(response.commands[0].command, "printf once");
+    assert!(response.messages.starts_with(&history));
+    assert_eq!(response.messages.len(), history.len() + 4);
+    assert_eq!(
+        response.messages[history.len()],
+        Message::user("continue after a command")
+    );
     let requests = server.requests().await;
     assert_eq!(requests.len(), 5);
     let final_messages = requests[4]["messages"].as_array().unwrap();

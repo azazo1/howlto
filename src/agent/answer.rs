@@ -115,6 +115,7 @@ pub struct AnswerAgent {
 
 #[derive(Debug, Clone)]
 pub struct AnswerAgentResponse {
+    /// 输入历史与本次新增消息组成的完整对话.
     pub messages: Vec<Message>,
     pub final_text: String,
     pub commands: Vec<CommandItem>,
@@ -299,7 +300,9 @@ impl AnswerAgent {
                 .multi_turn(EFFECTIVELY_UNLIMITED_TURNS)
                 .max_invalid_tool_call_retries(UNKNOWN_TOOL_RETRIES)
                 .await;
-            match stream::collect(stream, "Resolving", self.scroll_char_speed_limit).await {
+            match stream::collect(stream, next_history, "Resolving", self.scroll_char_speed_limit)
+                .await
+            {
                 Ok(outcome) => return Ok(outcome),
                 Err(error)
                     if attempt < PROVIDER_RETRY_ATTEMPTS
@@ -333,7 +336,14 @@ impl AnswerAgent {
                     history.clone(),
                 )
                 .await;
-            match stream::collect(stream, "Finalizing", self.scroll_char_speed_limit).await {
+            match stream::collect(
+                stream,
+                history.clone(),
+                "Finalizing",
+                self.scroll_char_speed_limit,
+            )
+            .await
+            {
                 Ok(outcome) => return Ok(outcome),
                 Err(error)
                     if attempt < PROVIDER_RETRY_ATTEMPTS
