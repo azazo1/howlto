@@ -44,16 +44,16 @@ fn file_filter(metadata: &Metadata) -> bool {
 }
 
 fn stderr_filter(metadata: &Metadata) -> bool {
-    // 忽略 rig_core 的 tracing, 因为它每次调用 api 都会输出 INFO, 不符合使用常理.
+    // 过滤 rig 各组件的内部 tracing, 保留应用自己的进度与诊断.
     !is_rig_metadata(metadata)
 }
 
 fn is_rig_metadata(metadata: &Metadata) -> bool {
-    let is_rig_module = metadata
-        .module_path()
-        .is_some_and(|module| module.starts_with("rig_core::"));
-    let target = metadata.target();
-    is_rig_module || target.starts_with("rig_core::")
+    let prefixes = ["rig_core::", "rig_agent::", "rig_http::", "rig_reqwest::", "rig_memory::"];
+    prefixes.iter().any(|prefix| {
+        metadata.module_path().is_some_and(|module| module.starts_with(prefix))
+            || metadata.target().starts_with(prefix)
+    })
 }
 
 fn current_log_date() -> Date {

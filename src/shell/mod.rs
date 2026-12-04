@@ -194,9 +194,15 @@ impl Shell {
             }};
         }
 
-        let system = System::new_with_specifics(
+        let system = match System::new_with_specifics(
             RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()),
-        );
+        ) {
+            Ok(system) => system,
+            Err(error) => {
+                debug!(%error, "无法检查进程, 回退到默认 shell.");
+                return shell_from_path(default_shell_path);
+            }
+        };
         let mut pid = fall_back_to_unknown!(get_current_pid().ok());
         loop {
             let cur_proc = fall_back_to_unknown!(system.process(pid));

@@ -355,6 +355,46 @@ async fn invalid_tool_arguments_are_returned_and_recovered() {
 }
 
 #[tokio::test]
+async fn malformed_tool_json_returns_feedback_without_name_repair() {
+    let server = MockServer::start(vec![
+        tool_response("submit_commands", "[1, 2]"),
+        tool_response("submit_commands", r#"{"commands":[{"command":"printf recovered"}]}"#),
+        text_response("recovered"),
+    ])
+    .await;
+    let response = make_agent(&server.base_url)
+        .resolve()
+        .prompt("recover invalid arguments".to_string())
+        .call()
+        .await
+        .unwrap();
+    assert_eq!(response.commands[0].command, "printf recovered");
+    let requests = server.requests().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1]["messages"].as_array().unwrap().iter()
+        .any(|message| message["role"] == "tool"));
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn permanent_provider_error_is_not_retried() {
+    let server = MockServer::start_with_status(vec![
+        (400, r#"{"error":{"message":"invalid request"}}"#.to_string()),
+    ]).await;
+    let error = make_agent(&server.base_url)
+        .resolve()
+        .prompt("invalid request".to_string())
+        .call()
+        .await
+        .unwrap_err();
+    let howlto::error::Error::StreamingError(error) = error else { panic!() };
+    assert!(matches!(error.as_ref(), rig_agent::completion::PromptError::Report(report)
+        if report.http_status == Some(400) && !report.is_retryable()));
+    assert_eq!(server.requests().await.len(), 1);
+    server.finish().await;
+}
+
+#[tokio::test]
 async fn unknown_tool_separator_is_repaired() {
     let server = MockServer::start(vec![
         tool_response(
@@ -401,8 +441,13 @@ async fn empty_primary_response_uses_no_tool_finalizer() {
     );
     let requests = server.requests().await;
     assert_eq!(requests.len(), 2);
-    assert!(requests[1]["messages"].as_array().unwrap()[1..]
-        .starts_with(&requests[0]["messages"].as_array().unwrap()[1..]));
+    let original = requests[0]["messages"].as_array().unwrap();
+    let recovered = requests[1]["messages"].as_array().unwrap();
+    // 新版编码器会合并相邻 user 消息, 原始请求仍须是合并内容的第一项.
+    assert_eq!(&recovered[1..3], &original[1..3]);
+    assert_eq!(recovered[3]["role"], original[3]["role"]);
+    assert_eq!(recovered[3]["content"][0]["text"], original[3]["content"]);
+    assert_eq!(recovered[3]["content"].as_array().unwrap().len(), 2);
     server.finish().await;
 }
 

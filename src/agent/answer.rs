@@ -11,17 +11,12 @@ use crate::{
     shell::Shell,
 };
 use reqwest::header::HeaderMap;
-use rig_core::{
-    agent::{
-        Agent as RigAgent, HookAction, InvalidToolCallContext, InvalidToolCallHookAction,
-        PromptHook,
-    },
-    client::CompletionClient,
-    message::Message,
-    providers::openai::{self, CompletionModel},
-    streaming::StreamingChat,
-    tool::ToolDyn,
+use rig_agent::{
+    Agent as RigAgent, AgentBuilder, AgentHook, HookContext,
+    agent::{CompletionCallAction, CompletionCallEvent, InvalidToolCallAction, InvalidToolCallContext},
 };
+use rig_core::{message::Message, providers::openai::OpenAIConfig};
+use rig_reqwest::ReqwestClient;
 use tracing::{debug, info, warn};
 use tokio::sync::Mutex;
 
@@ -64,23 +59,27 @@ fn endpoint_host(base_url: &str) -> Option<String> {
         .and_then(|url| url.host_str().map(str::to_owned))
 }
 
-impl PromptHook<CompletionModel> for HarnessHook {
+impl AgentHook for HarnessHook {
     async fn on_completion_call(
         &self,
-        prompt: &Message,
-        history: &[Message],
-    ) -> HookAction {
+        _ctx: &HookContext,
+        event: CompletionCallEvent<'_>,
+    ) -> CompletionCallAction {
         *self.retry_context.lock().await = Some(RetryContext {
-            prompt: prompt.clone(),
-            history: history.to_vec(),
+            prompt: event.prompt.clone(),
+            history: event.history.iter().map(|message| message.as_ref().clone()).collect(),
         });
-        HookAction::cont()
+        CompletionCallAction::Continue
     }
 
     async fn on_invalid_tool_call(
         &self,
+        _ctx: &HookContext,
         context: &InvalidToolCallContext,
-    ) -> InvalidToolCallHookAction {
+    ) -> Option<InvalidToolCallAction> {
+        if context.reason != rig_agent::agent::InvalidToolCallReason::UnknownTool {
+            return None;
+        }
         let normalized = normalize_tool_name(&context.tool_name);
         let matches = context
             .allowed_tools
@@ -93,21 +92,21 @@ impl PromptHook<CompletionModel> for HarnessHook {
                 repaired = %repaired_name,
                 "Repairing tool name."
             );
-            return InvalidToolCallHookAction::repair((*repaired_name).clone());
+            return Some(InvalidToolCallAction::repair((*repaired_name).clone()));
         }
 
-        InvalidToolCallHookAction::retry(format!(
+        Some(InvalidToolCallAction::retry(format!(
             "Unknown tool `{}`. Use exactly one of these tool names: {}.",
             context.tool_name,
             context.allowed_tools.join(", ")
-        ))
+        )))
     }
 }
 
 pub struct AnswerAgent {
     profile: AnswerProfile,
-    agent: RigAgent<CompletionModel, HarnessHook>,
-    finalizer: RigAgent<CompletionModel>,
+    agent: RigAgent,
+    finalizer: RigAgent,
     submissions: Arc<CommandSubmissions>,
     hook: HarnessHook,
     scroll_char_speed_limit: usize,
@@ -198,13 +197,10 @@ impl AnswerAgent {
             );
         }
         let http_client = http_client_builder.build()?;
-        let model = openai::Client::<reqwest::Client>::builder()
-            .base_url(&config.llm.base_url)
-            .api_key(&config.llm.api_key)
-            .http_client(http_client)
-            .build()?
-            .completions_api()
-            .completion_model(&config.llm.model);
+        let model = OpenAIConfig::new(config.llm.api_key.clone())
+            .with_base_url(&config.llm.base_url)
+            .connect(ReqwestClient::from(http_client))
+            .chat(&config.llm.model);
 
         let output_n = config.agent.answer.output_n as usize;
         let scroll_char_speed_limit = config.agent.scroll_char_speed_limit;
@@ -218,9 +214,9 @@ impl AnswerAgent {
             .output_n(config.agent.answer.output_n)
             .finish();
         let hook = HarnessHook::default();
-        let mut builder = rig_core::agent::AgentBuilder::new(model.clone())
+        let mut builder = AgentBuilder::new(model.clone())
             .preamble(&system_prompt)
-            .hook(hook.clone());
+            .add_hook(hook.clone());
         if let Some(max_tokens) = config.llm.max_tokens {
             builder = builder.max_tokens(max_tokens);
         }
@@ -234,26 +230,24 @@ impl AnswerAgent {
         }
 
         let shell_path = shell.path().to_path_buf();
-        let mut tools: Vec<Box<dyn ToolDyn>> = Vec::new();
         if config.agent.use_tool_explore {
-            tools.push(Box::new(Explore::new(shell_path.clone())));
+            builder = builder.tool(Explore::new(shell_path.clone()));
         }
         if config.agent.use_tool_elevate {
-            tools.push(Box::new(Elevate::new(shell_path.clone())));
+            builder = builder.tool(Elevate::new(shell_path.clone()));
         }
-        tools.push(Box::new(SubmitCommands::new(
+        let agent = builder.tool(SubmitCommands::new(
             shell_path,
             output_n,
             submissions.clone(),
-        )));
-        let agent = builder.tools(tools).build();
+        )).build();
 
         let finalizer_prompt = format!(
             "You recover a missing final response. Based on the complete conversation history, provide one concise, non-empty user-facing answer in {}. Do not call tools and do not discuss this recovery instruction.",
             config.agent.language
         );
         let mut finalizer_builder =
-            rig_core::agent::AgentBuilder::new(model).preamble(&finalizer_prompt);
+            AgentBuilder::new(model).preamble(&finalizer_prompt);
         if let Some(max_tokens) = config.llm.max_tokens {
             finalizer_builder = finalizer_builder.max_tokens(max_tokens);
         }
@@ -278,10 +272,14 @@ impl AnswerAgent {
     }
 
     fn retryable_provider_error(error: &Error) -> bool {
-        let message = error.to_string();
-        message.contains("Invalid status code 408")
-            || message.contains("Invalid status code 429")
-            || message.contains("Invalid status code 5")
+        let Error::StreamingError(error) = error else {
+            return false;
+        };
+        match error.as_ref() {
+            rig_agent::completion::PromptError::Provider(error) => error.is_retryable(),
+            rig_agent::completion::PromptError::Report(report) => report.is_retryable(),
+            _ => false,
+        }
     }
 
     fn provider_retry_delay(attempt: usize) -> Duration {
@@ -296,10 +294,11 @@ impl AnswerAgent {
             self.hook.clear_retry_context().await;
             let stream = self
                 .agent
-                .stream_chat(next_prompt.clone(), next_history.clone())
-                .multi_turn(EFFECTIVELY_UNLIMITED_TURNS)
+                .prompt(next_prompt.clone())
+                .history(next_history.clone())
+                .max_turns(EFFECTIVELY_UNLIMITED_TURNS)
                 .max_invalid_tool_call_retries(UNKNOWN_TOOL_RETRIES)
-                .await;
+                .stream();
             match stream::collect(stream, next_history, "Resolving", self.scroll_char_speed_limit)
                 .await
             {
@@ -331,11 +330,9 @@ impl AnswerAgent {
         for attempt in 0..=PROVIDER_RETRY_ATTEMPTS {
             let stream = self
                 .finalizer
-                .stream_chat(
-                    "Provide the final user-facing answer now. Do not leave it empty.",
-                    history.clone(),
-                )
-                .await;
+                .prompt("Provide the final user-facing answer now. Do not leave it empty.")
+                .history(history.clone())
+                .stream();
             match stream::collect(
                 stream,
                 history.clone(),

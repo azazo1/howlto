@@ -1,6 +1,6 @@
 use std::{collections::HashSet, convert::Infallible, path::PathBuf, process::Stdio, time::Duration};
 
-use rig_core::{completion::ToolDefinition, tool::Tool};
+use rig_core::tool::{Tool, ToolContext};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -133,18 +133,18 @@ impl Tool for SubmitCommands {
     type Args = SubmitCommandsArgs;
     type Output = SubmitCommandsResult;
 
-    async fn definition(&self, _prompt: String) -> ToolDefinition {
-        ToolDefinition {
-            name: self.name(),
-            description: format!(
-                "Submit up to {} runnable shell command candidates to the command selection UI. This does not finish the response; after calling it, provide a normal assistant message. Empty commands are ignored and exact duplicates are removed. If validation fails, correct the arguments and call this tool again.",
-                self.output_n
-            ),
-            parameters: parameters_for::<SubmitCommandsArgs>(),
-        }
+    fn description(&self) -> String {
+        format!(
+            "Submit up to {} runnable shell command candidates to the command selection UI. This does not finish the response; after calling it, provide a normal assistant message. Empty commands are ignored and exact duplicates are removed. If validation fails, correct the arguments and call this tool again.",
+            self.output_n
+        )
     }
 
-    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+    fn parameters(&self) -> serde_json::Value {
+        parameters_for::<SubmitCommandsArgs>()
+    }
+
+    async fn call(&self, _context: &mut ToolContext, args: Self::Args) -> Result<Self::Output, Self::Error> {
         let commands = filter_candidates(args.commands, self.output_n);
         if commands.is_empty() {
             return Ok(SubmitCommandsResult {
@@ -228,7 +228,7 @@ mod tests {
     async fn latest_valid_submission_wins() {
         let submissions = Arc::new(CommandSubmissions::default());
         let tool = SubmitCommands::new(PathBuf::from("/bin/sh"), 3, submissions.clone());
-        tool.call(SubmitCommandsArgs {
+        tool.call(&mut ToolContext::default(), SubmitCommandsArgs {
             commands: vec![CommandItem {
                 command: "printf first".into(),
                 description: String::new(),
@@ -236,7 +236,7 @@ mod tests {
         })
         .await
         .unwrap();
-        tool.call(SubmitCommandsArgs {
+        tool.call(&mut ToolContext::default(), SubmitCommandsArgs {
             commands: vec![CommandItem {
                 command: "printf second".into(),
                 description: String::new(),
@@ -251,7 +251,7 @@ mod tests {
     async fn invalid_submission_does_not_replace_valid_commands() {
         let submissions = Arc::new(CommandSubmissions::default());
         let tool = SubmitCommands::new(PathBuf::from("/bin/sh"), 3, submissions.clone());
-        tool.call(SubmitCommandsArgs {
+        tool.call(&mut ToolContext::default(), SubmitCommandsArgs {
             commands: vec![CommandItem {
                 command: "printf valid".into(),
                 description: String::new(),
@@ -260,7 +260,7 @@ mod tests {
         .await
         .unwrap();
         let result = tool
-            .call(SubmitCommandsArgs {
+            .call(&mut ToolContext::default(), SubmitCommandsArgs {
                 commands: vec![CommandItem {
                     command: "if".into(),
                     description: String::new(),
@@ -279,7 +279,7 @@ mod tests {
             3,
             Arc::new(CommandSubmissions::default()),
         );
-        let definition = tool.definition(String::new()).await;
+        let definition = rig_core::tool::tool_definition(&tool);
         let schema = definition.parameters.to_string();
         assert!(schema.contains("\"command\""));
         assert!(schema.contains("\"description\""));
@@ -300,7 +300,7 @@ mod tests {
         let submissions = Arc::new(CommandSubmissions::default());
         let tool = SubmitCommands::new(PathBuf::from("/missing/nu"), 3, submissions.clone());
         let result = tool
-            .call(SubmitCommandsArgs {
+            .call(&mut ToolContext::default(), SubmitCommandsArgs {
                 commands: vec![CommandItem {
                     command: "if invalid for sh".into(),
                     description: String::new(),

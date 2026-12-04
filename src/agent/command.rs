@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rig_core::{completion::ToolDefinition, tool::Tool};
+use rig_core::tool::{Tool, ToolContext};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -225,16 +225,16 @@ impl Tool for Explore {
     type Args = CommandArgs;
     type Output = CommandResult;
 
-    async fn definition(&self, _prompt: String) -> ToolDefinition {
-        ToolDefinition {
-            name: self.name(),
-            description: "Run one information-gathering shell command in a read-only, network-disabled OS sandbox. Use it for help, inspection, search, version checks, and other operations that do not need writes or network access. Tool failures are recoverable; inspect the structured result and correct the next call."
-                .into(),
-            parameters: parameters_for::<CommandArgs>(),
-        }
+    fn description(&self) -> String {
+        "Run one information-gathering shell command in a read-only, network-disabled OS sandbox. Use it for help, inspection, search, version checks, and other operations that do not need writes or network access. Tool failures are recoverable; inspect the structured result and correct the next call."
+            .into()
     }
 
-    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+    fn parameters(&self) -> serde_json::Value {
+        parameters_for::<CommandArgs>()
+    }
+
+    async fn call(&self, _context: &mut ToolContext, args: Self::Args) -> Result<Self::Output, Self::Error> {
         let started_at = Instant::now();
         let Some(sandbox) = &self.sandbox else {
             return Ok(CommandResult::failed(
@@ -275,16 +275,16 @@ impl Tool for Elevate {
     type Args = CommandArgs;
     type Output = CommandResult;
 
-    async fn definition(&self, _prompt: String) -> ToolDefinition {
-        ToolDefinition {
-            name: self.name(),
-            description: "Ask the user to approve one shell command, then run it without the read-only sandbox. Use only when writes, network access, or other side effects are required. A rejection is returned as a structured result visible to you."
-                .into(),
-            parameters: parameters_for::<CommandArgs>(),
-        }
+    fn description(&self) -> String {
+        "Ask the user to approve one shell command, then run it without the read-only sandbox. Use only when writes, network access, or other side effects are required. A rejection is returned as a structured result visible to you."
+            .into()
     }
 
-    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+    fn parameters(&self) -> serde_json::Value {
+        parameters_for::<CommandArgs>()
+    }
+
+    async fn call(&self, _context: &mut ToolContext, args: Self::Args) -> Result<Self::Output, Self::Error> {
         let started_at = Instant::now();
         if let Err(reason) = elevate::confirm_elevate(&args.command).await {
             return Ok(CommandResult::rejected(reason, started_at));
@@ -304,8 +304,6 @@ impl Tool for Elevate {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-
-    use rig_core::tool::Tool;
 
     use super::*;
 
@@ -333,9 +331,7 @@ mod tests {
 
     #[tokio::test]
     async fn generated_schema_matches_command_args() {
-        let definition = Explore::new(PathBuf::from("/bin/sh"))
-            .definition(String::new())
-            .await;
+        let definition = rig_core::tool::tool_definition(&Explore::new(PathBuf::from("/bin/sh")));
         let required = definition.parameters["required"].as_array().unwrap();
         assert!(required.iter().any(|field| field == "command"));
         assert!(!required.iter().any(|field| field == "timeout_secs"));

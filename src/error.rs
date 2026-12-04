@@ -17,7 +17,7 @@ pub enum Error {
     #[error(transparent)]
     ReqwestError(#[from] reqwest::Error),
     #[error("Streaming, {0}")]
-    StreamingError(String),
+    StreamingError(#[source] Box<rig_agent::completion::PromptError>),
     #[error("{0}")]
     AgentResponse(String),
     #[error("{0}")]

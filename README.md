@@ -12,6 +12,8 @@ Fast 🚀, cheap 🤩, and low-spec 🗿 -- driven perfectly by `gpt-4o-mini` or
 
 ## 安装
 
+从源码安装需要 Rust 1.97.1 或更新版本.
+
 ```shell
 cargo install --git https://github.com/azazo1/howlto.git
 ```
@@ -66,6 +68,8 @@ howlto
 ```
 
 普通单次执行, 包括 `--plain` 和管道附加输入, 也会自动把完整对话历史和最后一次输出保存到当前配置目录下的 `sessions/` 目录. 再次进入交互模式时即可继续.
+
+旧版会话会在加载时自动转换消息格式, 下次保存时写入新的格式版本. 无法迁移的会话会明确报错, 原文件保持不变.
 
 会话按工作目录分组, 默认全局占用上限为 64 MiB. 可以在 `config.toml` 中通过 `[session]` 调整:
 

@@ -15,10 +15,13 @@ use crate::{
     error::Result,
 };
 
+mod migration;
+
 const SESSION_FILE_SUFFIX: &str = ".json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
+    pub version: u64,
     pub id: Uuid,
     pub created_at: i64,
     pub updated_at: i64,
@@ -33,6 +36,7 @@ impl Session {
     pub fn new(cwd: &Path, prompt: &str, response: &AnswerAgentResponse) -> Self {
         let now = now_seconds();
         Self {
+            version: migration::CURRENT_VERSION,
             id: Uuid::new_v4(),
             created_at: now,
             updated_at: now,
@@ -117,8 +121,11 @@ impl SessionStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        match serde_json::from_str(&content) {
+        match migration::decode(&content) {
             Ok(session) => Ok(Some(session)),
+            Err(crate::error::Error::InvalidInput(message)) => {
+                Err(crate::error::Error::InvalidInput(message))
+            }
             Err(error) => {
                 warn!(path = %path.display(), error = %error, "Ignoring corrupt session file.");
                 Ok(None)
@@ -361,7 +368,7 @@ async fn set_dir_permissions(dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use rig_core::{OneOrMany, message::{Message, UserContent, Text}};
+    use rig_core::message::Message;
     use tokio::fs;
     use uuid::Uuid;
 
@@ -373,6 +380,7 @@ mod tests {
 
     fn sample_session(cwd: &Path, prompt: &str, updated_at: i64) -> Session {
         Session {
+            version: migration::CURRENT_VERSION,
             id: Uuid::new_v4(),
             created_at: updated_at,
             updated_at,
@@ -383,9 +391,7 @@ mod tests {
                 command: "printf ok".into(),
                 description: "test".into(),
             }],
-            messages: vec![Message::User {
-                content: OneOrMany::one(UserContent::Text(Text::new(prompt))),
-            }],
+            messages: vec![Message::user(prompt)],
         }
     }
 

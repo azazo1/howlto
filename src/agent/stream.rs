@@ -1,10 +1,10 @@
 use std::time::Duration;
 
+use rig_agent::agent::{MultiTurnStreamItem, StreamingResult};
 use rig_core::{
-    agent::{MultiTurnStreamItem, StreamingResult},
     completion::Usage,
     message::{Message, ToolResultContent},
-    streaming::{StreamedAssistantContent, StreamedUserContent, ToolCallDeltaContent},
+    streaming::{Item, PartKind, StreamEvent},
 };
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_stream::StreamExt;
@@ -124,8 +124,8 @@ pub(super) struct StreamOutcome {
     pub usage: Usage,
 }
 
-pub(super) async fn collect<R>(
-    mut stream: StreamingResult<R>,
+pub(super) async fn collect(
+    mut stream: StreamingResult,
     mut history: Vec<Message>,
     title: &str,
     scroll_char_speed_limit: usize,
@@ -153,52 +153,46 @@ pub(super) async fn collect<R>(
                 let Some(item) = item else {
                     break;
                 };
-                let item = item.map_err(|error| Error::StreamingError(error.to_string()))?;
+                let item = item.map_err(|error| Error::StreamingError(Box::new(error)))?;
                 match item {
-                    MultiTurnStreamItem::StreamAssistantItem(content) => match content {
-                        StreamedAssistantContent::Text(text) => {
-                            activity.push_text(&text.text);
+                    MultiTurnStreamItem::StreamAssistantItem(Item::Event(event)) => match event {
+                        StreamEvent::Text { text, .. } => {
+                            activity.push_text(&text);
                             span.pb_set_message(&activity.render());
                         }
-                        StreamedAssistantContent::Reasoning(reasoning) => {
-                            let reasoning = reasoning.display_text();
-                            if reasoning.is_empty() {
-                                activity.set_status("Thinking");
-                            } else {
-                                activity.push_reasoning(&reasoning);
-                            }
+                        StreamEvent::Reasoning { text, .. } => {
+                            activity.push_reasoning(&text);
                             span.pb_set_message(&activity.render());
                         }
-                        StreamedAssistantContent::ReasoningDelta { reasoning, .. } => {
-                            activity.push_reasoning(&reasoning);
+                        StreamEvent::Start { kind: PartKind::Reasoning, .. } => {
+                            activity.set_status("Thinking");
                             span.pb_set_message(&activity.render());
                         }
-                        StreamedAssistantContent::ToolCall { tool_call, .. } => {
-                            activity.set_status(&tool_status(&tool_call.function.name));
-                            span.pb_set_message(&activity.render());
-                            super::tool_call_log::log(
-                                &tool_call.function.name,
-                                &tool_call.function.arguments,
-                            );
-                        }
-                        StreamedAssistantContent::ToolCallDelta {
-                            content: ToolCallDeltaContent::Name(name),
-                            ..
-                        } => {
-                            activity.set_status(&tool_status(&name));
+                        StreamEvent::Start { kind: PartKind::ToolCall, name: Some(name), .. } => {
+                            activity.set_status(&tool_status(name.as_str()));
                             span.pb_set_message(&activity.render());
                         }
                         _ => {}
                     },
-                    MultiTurnStreamItem::StreamUserItem(content) => {
+                    MultiTurnStreamItem::ToolExecutionStarted { tool_call } => {
+                        activity.set_status(&tool_status(tool_call.function.name.as_str()));
+                        span.pb_set_message(&activity.render());
+                        super::tool_call_log::log(
+                            tool_call.function.name.as_str(),
+                            &tool_call.function.arguments_value(),
+                        );
+                    }
+                    MultiTurnStreamItem::ToolResult { tool_result } => {
                         activity.set_status("Tool result");
                         span.pb_set_message(&activity.render());
-                        let StreamedUserContent::ToolResult { tool_result, .. } = content;
                         for content in tool_result.content {
-                            if let ToolResultContent::Text(text) = content {
-                                let preview = text.text.chars().take(300).collect::<String>();
-                                debug!(result_len = text.text.len(), preview = %preview, "Tool result received.");
-                            }
+                            let text = match content {
+                                ToolResultContent::Text(text) => text.text,
+                                ToolResultContent::Json { value } => value.to_string(),
+                                _ => continue,
+                            };
+                            let preview = text.chars().take(300).collect::<String>();
+                            debug!(result_len = text.len(), preview = %preview, "Tool result received.");
                         }
                     }
                     MultiTurnStreamItem::CompletionCall(call) => {
@@ -224,11 +218,9 @@ pub(super) async fn collect<R>(
         Error::AgentResponse("Agent stream ended without a final response.".to_string())
     })?;
     // rig 的最终历史只包含本次调用新增的消息, 需要接在输入历史之后.
-    history.extend_from_slice(final_response.history().ok_or_else(|| {
-        Error::AgentResponse("Agent stream ended without conversation history.".to_string())
-    })?);
+    history.extend_from_slice(final_response.messages());
     Ok(StreamOutcome {
-        final_text: final_response.response().to_string(),
+        final_text: final_response.output(),
         messages: history,
         usage: final_response.usage(),
     })
