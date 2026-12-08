@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
 };
-use sysinfo::{ProcessRefreshKind, RefreshKind, System, get_current_pid};
+use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind, get_current_pid};
 use tracing::debug;
 
 mod init_scripts {
@@ -195,7 +195,11 @@ impl Shell {
         }
 
         let system = match System::new_with_specifics(
-            RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()),
+            // 只刷新进程基础信息与 exe: 父链检测只需要 pid/name/parent/exe.
+            // sysinfo 0.40 的 everything 会额外逐进程读取 GPU 等信息, macOS 上约 1 秒.
+            RefreshKind::nothing().with_processes(
+                ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+            ),
         ) {
             Ok(system) => system,
             Err(error) => {
